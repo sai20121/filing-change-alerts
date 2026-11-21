@@ -121,10 +121,10 @@ def _compare(c, cid, old_fid, new_fid):
         if ost.get(sec) != "ok" or nst.get(sec) != "ok":
             continue
         for ch in A.align(sec, ob.get(sec, []), nb.get(sec, []), all_old=oa, all_new=na):
-            c.execute("""insert into changes(comparison_id, section, kind, old_para_id, new_para_id, old_text, new_text, diff, sim, review)
-                         values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict do nothing""",
+            c.execute("""insert into changes(comparison_id, section, kind, old_para_id, new_para_id, old_text, new_text, diff, sim, review, noise)
+                         values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict do nothing""",
                       (cid, sec, ch.kind, ch.old and ch.old.id, ch.new and ch.new.id, ch.old and ch.old.text, ch.new and ch.new.text,
-                       ch.diff(), ch.sim, ch.review))
+                       ch.diff(), ch.sim, ch.review, ch.noise))
             n += 1
     return n
 

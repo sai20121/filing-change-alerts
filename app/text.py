@@ -41,3 +41,16 @@ def paras(text, min_chars=None):
 
 def contains(hay, needle):
     return norm(needle).lower() in norm(hay).lower()
+
+
+MONTHS = "january|february|march|april|may|june|july|august|september|october|november|december"
+NUMISH = re.compile(rf"\b(?:\d[\d,.]*%?|{MONTHS})\b", re.I)
+
+
+def numbers_only(a, b):
+    """True when a and b differ only in numbers, dates or page references.
+    Phase 1 mechanical rule only; semantic noise is Phase 2's job."""
+    if not a or not b:
+        return False
+    f = lambda t: NUMISH.sub("#", norm(t).lower())
+    return f(a) == f(b) and norm(a) != norm(b)

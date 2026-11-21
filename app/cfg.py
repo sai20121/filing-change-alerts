@@ -10,6 +10,7 @@ class Cfg(BaseSettings):
     poll_minutes: int = 10
     sim_hi: float = 0.92
     sim_lo: float = 0.60
+    lex_w: float = 0.35  # weight of leading-token overlap when pairing paragraphs
     min_para_chars: int = 40
     emb_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     emb_backend: str = "st"  # st | hash (offline fallback for tests)

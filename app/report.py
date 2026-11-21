@@ -7,7 +7,7 @@ from app.db import conn, q
 CSS = """body{font:14px/1.4 system-ui;margin:20px;max-width:1200px}h2{margin-top:40px;border-top:2px solid #ccc;padding-top:10px}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ddd;padding:4px 6px;vertical-align:top;text-align:left}
 .ok{color:#060}.bad{color:#a00}.warn{color:#a60}.para{border-left:3px solid #ddd;padding-left:6px;margin:2px 0;white-space:pre-wrap;font-size:12px}
-.added{background:#e6ffe6}.removed{background:#ffe6e6}.modified{background:#fff8dc}.diff del{background:#fbb}.diff ins{background:#bfb;text-decoration:none}"""
+.added{background:#e6ffe6}.removed{background:#ffe6e6}.modified{background:#fff8dc}.noiserow{opacity:.45}.diff del{background:#fbb}.diff ins{background:#bfb;text-decoration:none}"""
 
 
 def esc(s):
@@ -40,15 +40,19 @@ def render(c, fids):
             out.append("</details>")
         for cm in q(c, """select c.*, p.form pform, p.period_end pperiod from comparisons c join filings p on p.id=c.prev_id where c.filing_id=%s order by c.kind""", fid):
             out.append(f"<h3>Comparison: {cm['kind']} vs {esc(cm['pform'])} {cm['pperiod']} (alertable={cm['alertable']}, status={cm['status']}, {esc(cm['error'])})</h3>")
-            ch = q(c, "select * from changes where comparison_id=%s order by section, kind, id", cm["id"])
+            ch = q(c, "select * from changes where comparison_id=%s order by noise, section, kind, id", cm["id"])
+            nz = sum(1 for x in ch if x["noise"])
+            out.append(f"<p>{len(ch)} changes, {nz} flagged noise (number/date only) &rarr; <b>{len(ch)-nz} substantive</b></p>")
             if not ch:
                 out.append("<p>no changes</p>")
                 continue
-            out.append("<table><tr><th>section</th><th>kind</th><th>sim</th><th>review</th><th>text / diff</th></tr>")
+            out.append("<table><tr><th>section</th><th>kind</th><th>sim</th><th>flags</th><th>text / diff</th></tr>")
             for x in ch:
                 body = diff_html(x["diff"]) if x["kind"] == "modified" else esc(x["new_text"] or x["old_text"])
-                out.append(f"<tr class={x['kind']}><td>{x['section']}</td><td>{x['kind']}</td><td>{'' if x['sim'] is None else round(x['sim'],2)}</td>"
-                           f"<td>{'yes' if x['review'] else ''}</td><td class=diff>{body}</td></tr>")
+                flags = " ".join(f for f, on in (("review", x["review"]), ("noise", x["noise"])) if on)
+                out.append(f"<tr class='{x['kind']}{' noiserow' if x['noise'] else ''}'><td>{x['section']}</td><td>{x['kind']}</td>"
+                           f"<td>{'' if x['sim'] is None else round(x['sim'],2)}</td>"
+                           f"<td>{flags}</td><td class=diff>{body}</td></tr>")
             out.append("</table>")
     out.append("</body></html>")
     return "\n".join(out)

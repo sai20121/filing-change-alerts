@@ -1,10 +1,12 @@
 import difflib
+import re
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from app.cfg import cfg
+from app.text import numbers_only
 
 
 @dataclass
@@ -24,6 +26,7 @@ class Change:
     new: P | None
     sim: float | None
     review: bool
+    noise: bool = False
 
     def diff(self):
         if self.kind != "modified":
@@ -44,6 +47,25 @@ def _sims(A, B):
     if not A or not B:
         return np.zeros((len(A), len(B)))
     return np.stack([p.emb for p in A]) @ np.stack([p.emb for p in B]).T
+
+
+def _lead(t, n=12):
+    return set(re.findall(r"[a-z0-9]+", t.lower())[:n])
+
+
+def _lex(A, B):
+    """Jaccard on leading tokens. Embeddings alone swap near-identical paragraphs that differ
+    only by their subject ('Americas net sales...' vs 'Japan net sales...'); the lead words disambiguate."""
+    la, lb = [_lead(p.text) for p in A], [_lead(p.text) for p in B]
+    M = np.zeros((len(A), len(B)), dtype=np.float32)
+    for i, a in enumerate(la):
+        if not a:
+            continue
+        for j, b in enumerate(lb):
+            u = len(a | b)
+            if u:
+                M[i, j] = len(a & b) / u
+    return M
 
 
 def align(section, old, new, hi=None, lo=None, all_old=None, all_new=None):
@@ -67,14 +89,15 @@ def align(section, old, new, hi=None, lo=None, all_old=None, all_new=None):
     mo, mn = set(), set()
     if ro and rn:
         S = _sims(ro, rn)
-        ri, ci = linear_sum_assignment(-S)
+        # pair on the blended score, but judge modified/added/removed on cosine alone so thresholds stay readable
+        ri, ci = linear_sum_assignment(-(S + cfg.lex_w * _lex(ro, rn)))
         for i, j in zip(ri, ci):
             s = float(S[i, j])
             if s < lo:
                 continue
             mo.add(i)
             mn.add(j)
-            out.append(Change(section, "modified", ro[i], rn[j], s, s < hi))
+            out.append(Change(section, "modified", ro[i], rn[j], s, s < hi, numbers_only(ro[i].text, rn[j].text)))
 
     # unmatched -> removed/added, unless the same text lives elsewhere in the other filing (a move)
     oth_new = {p.hash for p in (all_new or new)}

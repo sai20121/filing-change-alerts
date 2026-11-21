@@ -19,6 +19,7 @@ ITEMS = {
         "risk_factors": ("risk_factors", "Item 1A"),
     },
 }
+MIN_SEC = 100  # shorter than this is a TOC fragment, not a section (TOC runs are also dropped in _regex)
 ALL = ["business", "risk_factors", "legal", "mda", "liquidity", "market_risk"]
 
 # 10-Q Item 1A that only points back to the 10-K
@@ -31,7 +32,17 @@ INC_BY_REF = re.compile(r"incorporated (herein )?by reference[^.]{0,200}(exhibit
 LIQ_HEAD = re.compile(r"^\s*liquidity and capital resources\s*$", re.I | re.M)
 PART_HEAD = re.compile(r"^\s*part\s+[iv]+\b[^\n]{0,60}$", re.I | re.M)
 ITEM_HEAD = re.compile(r"^\s*(?:part\s+[iv]+\s*[-–—.:]?\s*)?item\s+(\d{1,2}[ab]?)\s*[.:\-–—]?\s", re.I | re.M)
-PAGE_JUNK = re.compile(r"^\s*(\d{1,3}|table of contents|[a-z ]{0,40}\|\s*\d{4} form 10-[kq]\s*\|\s*\d{1,3})\s*$", re.I | re.M)
+# running headers/footers: bare page numbers, TOC links, and any short line carrying "Form 10-K/Q" + a page number
+PAGE_JUNK = re.compile(
+    r"^[ \t]*(?:\d{1,4}|table of contents|back to table of contents"
+    r"|.{0,60}?\bform\s+10-[kq]\b.{0,20}?\d{1,4}"
+    r"|\d{1,4}.{0,20}?\bform\s+10-[kq]\b.{0,60}?)[ \t]*$",
+    re.I | re.M,
+)
+# headings that end the Liquidity subsection inside MD&A
+LIQ_END = re.compile(
+    r"^\s*(recent accounting pronouncements|critical accounting (estimates|policies)"
+    r"|new accounting pronouncements|off-balance sheet)\b.*$", re.I | re.M)
 
 
 @dataclass
@@ -66,7 +77,8 @@ def _edgartools(html, form):
 
 
 def _plain(html):
-    tree = LH.fromstring(html)
+    # EDGAR documents start with <?xml ... encoding=...?>; lxml rejects that in a str, so parse bytes
+    tree = LH.fromstring(html.encode("utf-8", "replace") if isinstance(html, str) else html)
     for bad in tree.xpath("//table|//script|//style"):
         bad.drop_tree()
     for br in tree.xpath("//br"):
@@ -120,7 +132,7 @@ def extract(html, form_base):
     rx = None
     for name, (ekey, label) in want.items():
         txt, method = None, None
-        if ekey in et and (len(et[ekey][0]) > 200 or (name == "risk_factors" and NO_CHANGE.search(et[ekey][0]))):
+        if ekey in et and (len(et[ekey][0]) > MIN_SEC or (name == "risk_factors" and NO_CHANGE.search(et[ekey][0]))):
             txt, method = _strip_item_head(_clean(et[ekey][0])), et[ekey][1]
         else:
             if rx is None:
@@ -134,24 +146,35 @@ def extract(html, form_base):
                     if c and re.search(r"legal proceedings" if name == "legal" else r"risk factors", c[:200], re.I):
                         cand = c
                         break
-            if cand and (len(cand) > 200 or (name == "risk_factors" and NO_CHANGE.search(cand))):
+            if cand and (len(cand) > MIN_SEC or (name == "risk_factors" and NO_CHANGE.search(cand))):
                 txt, method = _strip_item_head(cand), "regex_fallback"
         res[name] = (txt, method)
+
+    # Liquidity is a subsection of MD&A: carve it out of mda so changes aren't counted in both.
+    liq = None
+    mda_txt = res.get("mda", (None, None))[0]
+    if mda_txt:
+        m = LIQ_HEAD.search(mda_txt)
+        if m:
+            e = LIQ_END.search(mda_txt, m.end())
+            end = e.start() if e else len(mda_txt)
+            liq = _clean(mda_txt[m.end():end])
+            mda_txt = _clean(mda_txt[:m.start()] + "\n\n" + mda_txt[end:])
+            res["mda"] = (mda_txt, res["mda"][1])
 
     out = []
     for name in ALL:
         if name == "liquidity":
-            mda = res.get("mda", (None, None))[0]
-            if mda and LIQ_HEAD.search(mda):
-                parts = LIQ_HEAD.split(mda, maxsplit=1)
-                out.append(Sec("liquidity", _clean(parts[1]), "ok", "mda_subheading"))
-            else:
-                out.append(Sec("liquidity", None, "absent", None))
+            out.append(Sec("liquidity", liq, "ok", "mda_subheading") if liq else Sec("liquidity", None, "absent", None))
             continue
         if name not in want:
             out.append(Sec(name, None, "absent", None))
             continue
         txt, method = res[name]
+        # a section whose whole body just points at an exhibit carries no comparable content
+        if txt is not None and len(txt) < 600 and INC_BY_REF.search(txt):
+            out.append(Sec(name, None, "extraction_failed", "incorporated_by_reference"))
+            continue
         if txt is None:
             probe = plain if plain is not None else _plain(html)
             if name == "mda" and INC_BY_REF.search(probe):
