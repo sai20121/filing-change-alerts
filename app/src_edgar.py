@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import random
 import re
@@ -66,6 +67,12 @@ def get_cached(url, key):
 
 
 # edgartools runs its own http; route it through our limiter so the IP-wide limit holds
+def _quiet():
+    if not cfg.verbose_libs:
+        for n in ("edgar", "edgar.documents", "edgartools", "httpx", "httpcore"):
+            logging.getLogger(n).setLevel(logging.WARNING)
+
+
 def _patch_edgartools():
     import edgar
     from edgar import httprequests as hr
@@ -83,6 +90,7 @@ def _patch_edgartools():
     hr._fca_patched = True
 
 
+_quiet()
 _patch_edgartools()
 
 
@@ -149,8 +157,29 @@ def doc_url(cik, accession, primary_doc):
     return f"{SEC}/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}/{primary_doc}"
 
 
+CHARSET = re.compile(rb'charset=["\']?\s*([\w-]+)', re.I)
+
+
+def decode(b):
+    """EDGAR documents are not all UTF-8; many are cp1252. Forcing UTF-8 turns curly quotes
+    and currency symbols into U+FFFD, which then shows up in quotes we hand to users."""
+    if b[:3] == b"\xef\xbb\xbf":
+        return b[3:].decode("utf-8", "replace")
+    m = CHARSET.search(b[:4096])
+    tries = []
+    if m:
+        tries.append(m.group(1).decode("ascii", "ignore").lower())
+    tries += ["utf-8", "cp1252", "latin-1"]
+    for enc in tries:
+        try:
+            return b.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return b.decode("utf-8", "replace")
+
+
 def fetch_html(cik, accession, primary_doc):
-    return get_cached(doc_url(cik, accession, primary_doc), f"{int(cik)}/{accession}/{primary_doc}").decode("utf-8", "replace")
+    return decode(get_cached(doc_url(cik, accession, primary_doc), f"{int(cik)}/{accession}/{primary_doc}"))
 
 
 def edgar_filing(accession):

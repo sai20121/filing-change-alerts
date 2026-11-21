@@ -42,11 +42,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--ticker", default="DEMO")
     ap.add_argument("--live", action="store_true")
+    ap.add_argument("--reset", action="store_true", help="re-extract filings already processed")
+    ap.add_argument("--years", type=float, default=1.2)
     a = ap.parse_args(argv)
     migrate()
     if a.live:
         from app.backfill import main as bf
-        bf(["--ticker", a.ticker, "--years", "1.2"])
+        bf(["--ticker", a.ticker, "--years", str(a.years)] + (["--reset"] if a.reset else []))
     else:
         load_fixtures(ticker=a.ticker)
     show(a.ticker)

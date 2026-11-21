@@ -1,5 +1,7 @@
 import re
+from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 
 from lxml import html as LH
 
@@ -56,6 +58,7 @@ class Sec:
 def _clean(t):
     t = t.replace("\xa0", " ")
     t = PAGE_JUNK.sub("", t)
+    t = _strip_running(t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
 
@@ -76,11 +79,51 @@ def _edgartools(html, form):
     return out
 
 
+def _strip_running(t):
+    """Remove running page headers. Microsoft prints "PART I / Item 1A" at the top of every page,
+    so ITEM_HEAD matched 107 times in one 10-K and every section ended at the next page's header.
+    A short line repeating many times is furniture; the real heading ("ITEM 1A. RISK FACTORS")
+    appears once and survives."""
+    lines = t.split("\n")
+    seen = Counter(l.strip() for l in lines if 0 < len(l.strip()) <= 80)
+    rep = {k for k, n in seen.items() if n >= 5}
+    if not rep:
+        return t
+    return "\n".join(l for l in lines if l.strip() not in rep)
+
+
+NUMCELL = re.compile(r"^[\s$€£(){}\[\]%+\-–—.,0-9]*$")
+
+
+def _is_data_table(el):
+    """A financial table (figures, short labels) vs a layout table (paragraphs of prose).
+    Only the first is dropped: the second often contains the filing itself."""
+    cells = el.xpath(".//td|.//th")
+    if not cells:
+        return False
+    texts = [(c.text_content() or "").strip() for c in cells]
+    if any(len(t) > 300 for t in texts):
+        return False  # a cell holding a paragraph means this is layout
+    words = sum(len(t.split()) for t in texts)
+    if len(cells) >= 4 and words / len(cells) < 12:
+        return True  # many short cells: a figures table
+    numish = sum(1 for t in texts if not t or NUMCELL.match(t))
+    return len(cells) >= 3 and numish / len(cells) >= 0.5
+
+
 def _plain(html):
     # EDGAR documents start with <?xml ... encoding=...?>; lxml rejects that in a str, so parse bytes
     tree = LH.fromstring(html.encode("utf-8", "replace") if isinstance(html, str) else html)
-    for bad in tree.xpath("//table|//script|//style"):
+    for bad in tree.xpath("//script|//style|//*[local-name()='header']"
+                          "|//*[contains(translate(@style,'DISPLAYNO:','displayno:'),'display:none')]"):
         bad.drop_tree()
+    # Many filers lay the whole document out inside tables. Dropping every table loses the
+    # filing (Microsoft's risk factors came through at 3.5k chars against Apple's 86k).
+    # Drop tables that hold figures; keep tables that hold prose. Deepest first, so a data
+    # table nested in a layout table still goes.
+    for t in sorted(tree.xpath("//table"), key=lambda e: -len(list(e.iterancestors()))):
+        if _is_data_table(t):
+            t.drop_tree()
     for br in tree.xpath("//br"):
         br.tail = "\n" + (br.tail or "")
     for el in tree.xpath("//p|//div|//li|//h1|//h2|//h3|//h4|//tr"):
@@ -112,11 +155,7 @@ def _regex(text, form):
         body.append((pos, it, nxt))
     out = {}
     for pos, it, nxt in body:
-        key = f"ITEM {it}"
-        if key not in out:  # 10-Q repeats item numbers across Parts; first substantive wins per Part order
-            out[key] = text[pos:nxt]
-        else:
-            out[key + "#2"] = text[pos:nxt]
+        out.setdefault(f"ITEM {it}", []).append(text[pos:nxt])
     return out
 
 
@@ -134,20 +173,24 @@ def extract(html, form_base):
         txt, method = None, None
         if ekey in et and (len(et[ekey][0]) > MIN_SEC or (name == "risk_factors" and NO_CHANGE.search(et[ekey][0]))):
             txt, method = _strip_item_head(_clean(et[ekey][0])), et[ekey][1]
-        else:
+        if True:
             if rx is None:
                 plain = _plain(html)
                 rx = _regex(plain, form_base)
-            cand = rx.get(label.upper())
-            # 10-Q: Part II Item 1/1A share numbers with Part I items; take the one that mentions the topic
+            spans = rx.get(label.upper()) or []
+            cand = max(spans, key=len) if spans else None
+            # 10-Q: Part II Item 1/1A share numbers with Part I items; take the one naming the topic
             if form_base == "10-Q" and name in ("legal", "risk_factors"):
-                for k in (label.upper(), label.upper() + "#2"):
-                    c = rx.get(k)
-                    if c and re.search(r"legal proceedings" if name == "legal" else r"risk factors", c[:200], re.I):
-                        cand = c
-                        break
+                topic = r"legal proceedings" if name == "legal" else r"risk factors"
+                named = [c for c in spans if re.search(topic, c[:200], re.I)]
+                if named:
+                    cand = max(named, key=len)
             if cand and (len(cand) > MIN_SEC or (name == "risk_factors" and NO_CHANGE.search(cand))):
-                txt, method = _strip_item_head(cand), "regex_fallback"
+                cand = _strip_item_head(cand)
+                # whichever found more of the section wins: edgartools truncates on some filers,
+                # the regex split on others
+                if txt is None or len(cand) > len(txt) * 1.2:
+                    txt, method = cand, "regex_fallback"
         res[name] = (txt, method)
 
     # Liquidity is a subsection of MD&A: carve it out of mda so changes aren't counted in both.
@@ -188,3 +231,75 @@ def extract(html, form_base):
             continue
         out.append(Sec(name, txt, "ok", method))
     return out
+
+
+def probe(html, form_base):
+    """Compact structural report for one filing: why did a section come out the size it did?
+    python -m app.sections --accession 0000950170-26-012345"""
+    from lxml import html as LH
+    raw = LH.fromstring(html.encode("utf-8", "replace") if isinstance(html, str) else html)
+    tables = raw.xpath("//table")
+    data = sum(1 for t in tables if _is_data_table(t))
+    print(f"html chars        : {len(html):,}")
+    print(f"tables            : {len(tables)} ({data} classed as figures, {len(tables)-data} as layout)")
+    plain = _plain(html)
+    print(f"text after _plain : {len(plain):,}")
+    heads = [(m.start(), m.group(1).upper()) for m in ITEM_HEAD.finditer(plain)]
+    print(f"item headings     : {len(heads)}  {[h[1] for h in heads][:30]}")
+    parts = [m.start() for m in PART_HEAD.finditer(plain)]
+    print(f"part headings     : {len(parts)} at {parts[:12]}")
+    rx = _regex(plain, form_base)
+    print(f"after TOC drop    : {sorted(rx)}")
+    for k in sorted(rx):
+        print(f"   {k:12} {len(rx[k]):>8,} chars   {rx[k][:70]!r}")
+    print("\nfinal sections:")
+    for s in extract(html, form_base):
+        print(f"   {s.name:13} {s.status:18} {str(s.method):26} {len(s.text or ''):>8,}")
+    # where does the biggest gap in the text sit? a section cut short usually ends at a heading
+    print(f"\nfirst 300 chars of text: {plain[:300]!r}")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    from app.db import conn, one
+    from app.src_edgar import fetch_html
+
+    from app.db import q
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--accession")
+    ap.add_argument("--ticker", help="probe this company's newest filing")
+    ap.add_argument("--form", default="10-K")
+    ap.add_argument("--list", action="store_true", help="just list what is stored")
+    a = ap.parse_args()
+    with conn() as c:
+        if a.list or not (a.accession or a.ticker):
+            for r in q(c, """select co.ticker, f.form, f.period_end, f.accession, f.status
+                             from filings f join companies co on co.cik=f.cik
+                             where (%s::text is null or co.ticker=%s)
+                             order by co.ticker, f.period_end desc""",
+                       a.ticker.upper() if a.ticker else None, a.ticker.upper() if a.ticker else None):
+                print(f"  {r['ticker']:6} {r['form']:7} {r['period_end']}  {r['accession']}  {r['status']}")
+            raise SystemExit(0)
+        if a.accession:
+            f = one(c, "select f.*, co.ticker from filings f join companies co on co.cik=f.cik where f.accession=%s", a.accession)
+            if not f:
+                print(f"no filing {a.accession}. stored filings:")
+                for r in q(c, """select co.ticker, f.form, f.period_end, f.accession from filings f
+                                 join companies co on co.cik=f.cik order by co.ticker, f.period_end desc limit 40"""):
+                    print(f"  {r['ticker']:6} {r['form']:7} {r['period_end']}  {r['accession']}")
+                raise SystemExit(1)
+        else:
+            f = one(c, """select f.*, co.ticker from filings f join companies co on co.cik=f.cik
+                          where co.ticker=%s and f.form=%s order by f.period_end desc limit 1""",
+                    a.ticker.upper(), a.form)
+            if not f:
+                raise SystemExit(f"no {a.form} stored for {a.ticker.upper()}")
+    print(f"{f['ticker']} {f['form']} {f['period_end']}  {f['url']}\n")
+    url = f["url"] or ""
+    if url.startswith("fixture://"):
+        doc = Path("tests/fixtures") / url.removeprefix("fixture://")
+        probe(doc.read_text(), f["form_base"])
+    else:
+        probe(fetch_html(f["cik"], f["accession"], url.rsplit("/", 1)[-1]), f["form_base"])

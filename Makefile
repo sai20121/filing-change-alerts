@@ -1,6 +1,6 @@
 T ?= AAPL
 
-.PHONY: setup db migrate test demo demo-live backfill report worker fixtures
+.PHONY: setup db migrate test demo demo-live backfill report worker fixtures judge cost label eval
 
 setup:
 	uv sync --extra dev
@@ -29,6 +29,18 @@ backfill: migrate
 
 report:
 	uv run python -m app.report --sample 20 --out out/inspect.html
+
+judge:
+	uv run python -m app.judge --ticker $(T)
+
+cost:
+	uv run python -m app.cost
+
+label:
+	uv run uvicorn app.label:app --port 8000
+
+eval:
+	uv run python -m eval.run
 
 worker: migrate
 	uv run python -m app.worker

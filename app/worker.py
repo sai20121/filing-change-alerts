@@ -4,6 +4,7 @@ import sys
 from apscheduler.schedulers.blocking import BlockingScheduler
 
 from app import ingest as I
+from app.judge import judge_filing
 from app.cfg import cfg
 from app.db import conn, migrate
 
@@ -45,6 +46,8 @@ def job_reconcile():
 
 
 def drain():
+    """Advance every pending filing to compared, then judge whatever is ready.
+    Without the judging step the worker would ingest for ever and never produce an alert."""
     with conn() as c:
         ids = I.pending(c)
     for fid in ids:
@@ -52,6 +55,15 @@ def drain():
             I.process(fid)
         except Exception:
             log.exception("filing %s failed", fid)
+    with conn() as c:
+        ready = [r["id"] for r in c.execute(
+            "select id from filings where status='compared' order by period_end").fetchall()]
+    for fid in ready:
+        try:
+            n = judge_filing(fid)
+            log.info("filing %s judged -> %d change(s) worth sending", fid, n)
+        except Exception:
+            log.exception("judging filing %s failed", fid)
 
 
 def main():

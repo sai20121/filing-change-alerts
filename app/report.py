@@ -7,7 +7,7 @@ from app.db import conn, q
 CSS = """body{font:14px/1.4 system-ui;margin:20px;max-width:1200px}h2{margin-top:40px;border-top:2px solid #ccc;padding-top:10px}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ddd;padding:4px 6px;vertical-align:top;text-align:left}
 .ok{color:#060}.bad{color:#a00}.warn{color:#a60}.para{border-left:3px solid #ddd;padding-left:6px;margin:2px 0;white-space:pre-wrap;font-size:12px}
-.added{background:#e6ffe6}.removed{background:#ffe6e6}.modified{background:#fff8dc}.noiserow{opacity:.45}.diff del{background:#fbb}.diff ins{background:#bfb;text-decoration:none}"""
+.added{background:#e6ffe6}.removed{background:#ffe6e6}.modified{background:#fff8dc}.noiserow{opacity:.45}ol.alert li{margin:8px 0}.q{color:#444;font-style:italic}.diff del{background:#fbb}.diff ins{background:#bfb;text-decoration:none}"""
 
 
 def esc(s):
@@ -28,6 +28,18 @@ def render(c, fids):
             out.append(f"<p><a href='{esc(f['url'])}'>{esc(f['accession'])}</a></p>")
         if f["error"]:
             out.append(f"<p class=bad>{esc(f['error'])}</p>")
+        alerts = q(c, """select j.rank, j.label, j.score, j.why, j.quote, ch.section
+                          from judgments j join changes ch on ch.id=j.change_id
+                          join comparisons cm on cm.id=j.comparison_id
+                          where cm.filing_id=%s and j.rank is not null order by j.rank""", fid)
+        if alerts:
+            out.append(f"<h3>Alert: {len(alerts)} change(s) worth sending</h3><ol class=alert>")
+            for j in alerts:
+                out.append(f"<li><b>{esc(j['label'])}</b> <small>({j['section']}, score {j['score']})</small><br>"
+                           f"{esc(j['why'])}<br><span class=q>&ldquo;{esc(j['quote'])}&rdquo;</span></li>")
+            out.append("</ol>")
+        elif q(c, "select 1 from judgments j join comparisons cm on cm.id=j.comparison_id where cm.filing_id=%s limit 1", fid):
+            out.append("<h3>Alert</h3><p><i>Nothing scored high enough to send. No email for this filing.</i></p>")
         out.append("<h3>Sections</h3><table><tr><th>name</th><th>status</th><th>method</th><th>chars</th><th>paras</th></tr>")
         for s in q(c, "select s.*, (select count(*) from paras p where p.section_id=s.id) n from sections s where filing_id=%s order by name", fid):
             cls = "ok" if s["status"] == "ok" else ("warn" if s["status"] in ("absent", "no_change_ref") else "bad")
@@ -70,7 +82,7 @@ def main(argv=None):
         else:
             fids = [r["id"] for r in q(c, "select id from filings where status<>'new' order by random() limit %s", a.sample)]
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(a.out).write_text(render(c, fids))
+        Path(a.out).write_text(render(c, fids), encoding="utf-8")
     print(f"wrote {a.out} ({len(fids)} filings)")
 
 
